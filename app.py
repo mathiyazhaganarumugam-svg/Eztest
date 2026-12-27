@@ -4,23 +4,24 @@ import pandas as pd
 import io
 import re
 import html
+import zipfile
 from difflib import SequenceMatcher, ndiff
 from openpyxl.styles import Font, PatternFill, Alignment
 
 st.set_page_config(page_title="EZTest Full QA Validator", layout="wide")
-st.title("EZTest: DOCX vs TP4 Complete Content QA Validator")
+st.title("EZTest: DOCX vs ZIP/TP4 Complete Content QA Validator")
 
 st.write(
-    "Input `.docx` file matrum Output `.tp4` file upload pannunga. "
-    "Question, Options, Answer, Feedback content-la **missing content, additional content, "
-    "missing space, additional space** ellathayum check panni Excel Error Report tharum."
+    "Input `.docx` file matrum Output `.zip` (or `.tp4`) file upload pannunga. "
+    "ZIP kulla irukka `.tp4` file-a automatic-ah extract panni, Question, Options, Answer, Feedback content-la "
+    "**missing content, additional content, missing space, additional space** ellathayum check panni Excel Error Report tharum."
 )
 
 col1, col2 = st.columns(2)
 with col1:
     docx_file = st.file_uploader("Upload Input DOCX File", type=["docx"])
 with col2:
-    tp4_file = st.file_uploader("Upload Output TP4 File", type=["tp4", "xml", "txt"])
+    output_file = st.file_uploader("Upload Output ZIP / TP4 File", type=["zip", "tp4", "xml", "txt"])
 
 match_threshold = st.slider(
     "Question Matching Sensitivity (Similarity Threshold)",
@@ -33,6 +34,28 @@ match_threshold = st.slider(
 
 
 # ----------------------------
+# Extract TP4 from ZIP or Direct Upload
+# ----------------------------
+def read_output_tp4_bytes(uploaded_file):
+    """
+    Uploaded file .zip-a iruntha, athukulla irukka .tp4 file-a automatic-ah extract pannum.
+    Direct .tp4 / .xml / .txt file-a iruntha appadiye bytes return pannum.
+    """
+    file_name = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.read()
+
+    if file_name.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            tp4_entries = [name for name in zf.namelist() if name.lower().endswith(".tp4")]
+            if not tp4_entries:
+                raise ValueError(f"ZIP file-la entha .tp4 file-um kidaikkala. Found files: {zf.namelist()}")
+            chosen_entry = tp4_entries[0]
+            return zf.read(chosen_entry), chosen_entry
+
+    return raw_bytes, uploaded_file.name
+
+
+# ----------------------------
 # Text Cleaning & Diff Helpers
 # ----------------------------
 def clean_html_to_text(s: str) -> str:
@@ -41,9 +64,7 @@ def clean_html_to_text(s: str) -> str:
         return ""
     s = html.unescape(s)
     s = s.replace("\xa0", " ")
-    # <br> -> newline/space
     s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
-    # Remove HTML tags
     s = re.sub(r"</?(?:p|strong|em|b|i|u|span|div)[^>]*>", "", s, flags=re.IGNORECASE)
     return s.strip("\r\n")
 
@@ -80,16 +101,9 @@ def find_diff_summary(expected: str, actual: str, max_len: int = 180) -> str:
 
 
 def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual: str):
-    """
-    Rendu text compare panni:
-    - Exact match -> None
-    - Space-only diff -> Space Issue (Additional / Missing space)
-    - Word/char diff -> Content Issue (Missing / Additional content)
-    """
     exp = (expected or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
     act = (actual or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
 
-    # Strip only outer newlines
     exp_s = exp.strip("\n")
     act_s = act.strip("\n")
 
@@ -99,7 +113,6 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
     exp_norm = normalize_ws(exp_s)
     act_norm = normalize_ws(act_s)
 
-    # Empty checks
     if exp_norm and not act_norm:
         return {
             "DOCX Q#": q_id,
@@ -123,7 +136,6 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
             "TP4 Content": act_norm[:300]
         }
 
-    # Whitespace-only difference (additional / missing / leading / trailing / double space)
     if exp_norm == act_norm:
         if len(act_s) > len(exp_s):
             issue_type = "Additional Space"
@@ -145,7 +157,6 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
             "TP4 Content": repr(act_s[:200])
         }
 
-    # Actual content mismatch
     diff_msg = find_diff_summary(exp_norm, act_norm)
     return {
         "DOCX Q#": q_id,
@@ -163,9 +174,6 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
 # DOCX Parser
 # ----------------------------
 def split_question_and_options(cell_text: str):
-    """
-    'Question text\nA. opt1\nB. opt2\nC. opt3\nD. opt4' -> (stem, {'A': 'opt1', ...})
-    """
     text = (cell_text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     pattern = re.compile(r"(?:^|\n)\s*([A-E])[\.\)]\s+", flags=re.MULTILINE)
     matches = list(pattern.finditer(text))
@@ -224,12 +232,7 @@ def parse_docx(file):
 # TP4 Parser (EZTest Format)
 # ----------------------------
 def parse_tp4(file_bytes: bytes):
-    """
-    EZTest .tp4 (binary + embedded XML <questionProperties>) file-a parse panni
-    individual question records edukkum.
-    """
     raw = file_bytes.decode("latin-1", errors="ignore")
-    # Split by <questionProperties> ... </questionProperties>
     blocks = re.split(r"(<\?xml[^>]*\?>\s*<questionProperties>.*?</questionProperties>)", raw, flags=re.DOTALL)
 
     records = []
@@ -237,33 +240,25 @@ def parse_tp4(file_bytes: bytes):
         body = blocks[i]
         props_xml = blocks[i + 1]
 
-        # Focus on the tail region before this questionProperties block (avoid previous binary tail)
         tb_matches = list(re.finditer(r"TB\s*\d{2}-\d+", body))
         if not tb_matches:
             continue
         tb_match = tb_matches[-1]
         tb_id = tb_match.group(0)
 
-        # Look slightly before TB id for the question stem (<p>...</p>)
         pre_slice = body[max(0, tb_match.start() - 1200):tb_match.start()]
         post_slice = body[tb_match.end():]
 
-        # Extract stem <p>...</p> (handle nested <p><p>...</p></p>)
         stem_matches = re.findall(r"<p>(.*)</p>", pre_slice, flags=re.IGNORECASE | re.DOTALL)
-        if stem_matches:
-            stem_raw = stem_matches[-1]
-        else:
-            stem_raw = ""
+        stem_raw = stem_matches[-1] if stem_matches else ""
         stem_clean = clean_html_to_text(stem_raw)
 
-        # Extract commonFeedback from XML
         fb_m = re.search(
             r'<property\s+name="commonFeedback"\s+type="string"\s+value="([^"]*)"',
             props_xml
         )
         feedback_clean = clean_html_to_text(fb_m.group(1)) if fb_m else ""
 
-        # Check if MCQ/TF (has binary answer flags like 0  1  0  0 or 1  0)
         p_options = re.findall(r"<p>(.*?)</p>", post_slice, flags=re.IGNORECASE | re.DOTALL)
         flag_match = re.search(r"(\b[01]\b(?:\s+\b[01]\b){1,4})", post_slice)
 
@@ -271,11 +266,9 @@ def parse_tp4(file_bytes: bytes):
         essay_ans = ""
         options_list = []
 
-        # Detect essay vs MCQ using fieldWidth property in questionProperties
         is_essay = 'name="fieldWidth"' in props_xml
 
         if is_essay:
-            # For essay/short answer, model answer is stored in <p>...</p> in post_slice
             if p_options:
                 essay_ans = clean_html_to_text(p_options[0])
         else:
@@ -302,7 +295,6 @@ def parse_tp4(file_bytes: bytes):
 
 
 def match_docx_to_tp4(docx_q, tp4_records, threshold=0.65):
-    """Best matching TP4 record-a return pannum."""
     target = normalize_for_match(docx_q["question"])
     best_rec = None
     best_score = 0.0
@@ -322,11 +314,13 @@ def match_docx_to_tp4(docx_q, tp4_records, threshold=0.65):
 # ----------------------------
 # Main UI Logic
 # ----------------------------
-if docx_file and tp4_file:
+if docx_file and output_file:
     if st.button("Run Complete QA Check", type="primary"):
         try:
             docx_questions = parse_docx(docx_file)
-            tp4_bytes = tp4_file.read()
+            tp4_bytes, extracted_name = read_output_tp4_bytes(output_file)
+            st.info(f"Checking extracted TP4 file: `{extracted_name}`")
+
             tp4_records = parse_tp4(tp4_bytes)
 
             issues = []
@@ -359,14 +353,12 @@ if docx_file and tp4_file:
 
                 # 2. Options & Answer Content
                 if dq["type"] == "MCQ/TF":
-                    # Options check
                     for idx, (label, opt_text) in enumerate(dq["options"].items()):
                         tp4_opt = rec["options"][idx] if idx < len(rec["options"]) else ""
                         opt_issue = compare_field(q_id, tp4_id, f"Option {label}", opt_text, tp4_opt)
                         if opt_issue:
                             issues.append(opt_issue)
 
-                    # Extra options in TP4?
                     if len(rec["options"]) > len(dq["options"]) and dq["options"]:
                         issues.append({
                             "DOCX Q#": q_id,
@@ -379,12 +371,10 @@ if docx_file and tp4_file:
                             "TP4 Content": str(rec["options"])[:200]
                         })
 
-                    # Answer key check
                     ans_issue = compare_field(q_id, tp4_id, "Answer", dq["ans"].upper(), rec["ans_letter"].upper())
                     if ans_issue:
                         issues.append(ans_issue)
                 else:
-                    # Essay / Short Answer model answer check
                     ea_issue = compare_field(q_id, tp4_id, "Answer (Essay/SA)", dq["ans"], rec["essay_ans"])
                     if ea_issue:
                         issues.append(ea_issue)
@@ -394,7 +384,6 @@ if docx_file and tp4_file:
                 if fb_issue:
                     issues.append(fb_issue)
 
-            # Metrics Display
             st.subheader("QA Summary")
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("DOCX Questions", len(docx_questions))
@@ -409,14 +398,12 @@ if docx_file and tp4_file:
                 st.error(f"Total {len(issues)} issue(s) kandupidikkappattathu!")
                 st.dataframe(df_issues, use_container_width=True)
 
-                # Summary dataframe by Issue Type
                 df_summary = (
                     df_issues.groupby(["Field", "Issue Type", "Severity"])
                     .size()
                     .reset_index(name="Count")
                 )
 
-                # Styled Excel (.xlsx) Report Generation
                 excel_buffer = io.BytesIO()
                 with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
                     df_summary.to_excel(writer, index=False, sheet_name="Summary")
