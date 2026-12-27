@@ -1,175 +1,451 @@
 import streamlit as st
 from docx import Document
-import xml.etree.ElementTree as ET
 import pandas as pd
 import io
 import re
+import html
+from difflib import SequenceMatcher, ndiff
+from openpyxl.styles import Font, PatternFill, Alignment
 
-st.set_page_config(page_title="EZTest Table Header Checker", layout="wide")
-st.title("EZTest: DOCX Table Header vs TP4 Validator")
+st.set_page_config(page_title="EZTest Full QA Validator", layout="wide")
+st.title("EZTest: DOCX vs TP4 Complete Content QA Validator")
 
-# Screenshot-la irukka expected headers
-DEFAULT_HEADERS = ["Q#", "Question & Answer Options", "Reference", "Ans", "Feedback"]
-
-st.write("Input `.docx` table-la irukka header row matrum Output `.tp4` file-a compare panni Excel Error Report edukkalam.")
-
-expected_input = st.text_input(
-    "Expected Table Headers (comma separated):",
-    value=", ".join(DEFAULT_HEADERS)
+st.write(
+    "Input `.docx` file matrum Output `.tp4` file upload pannunga. "
+    "Question, Options, Answer, Feedback content-la **missing content, additional content, "
+    "missing space, additional space** ellathayum check panni Excel Error Report tharum."
 )
-expected_headers = [h.strip() for h in expected_input.split(",") if h.strip()]
 
 col1, col2 = st.columns(2)
 with col1:
     docx_file = st.file_uploader("Upload Input DOCX File", type=["docx"])
 with col2:
-    tp4_file = st.file_uploader("Upload Output TP4 File", type=["tp4", "xml"])
+    tp4_file = st.file_uploader("Upload Output TP4 File", type=["tp4", "xml", "txt"])
+
+match_threshold = st.slider(
+    "Question Matching Sensitivity (Similarity Threshold)",
+    min_value=0.45,
+    max_value=0.95,
+    value=0.65,
+    step=0.05,
+    help="Question text konjam edit aagiyirunthalum match aaga 0.65 best."
+)
 
 
-def normalize_text(text):
-    """Extra spaces/newlines remove panni clean-a compare panna help pannum."""
-    return re.sub(r"\s+", " ", text or "").strip()
+# ----------------------------
+# Text Cleaning & Diff Helpers
+# ----------------------------
+def clean_html_to_text(s: str) -> str:
+    """HTML tags remove panni entities decode pannum, aana spaces-a preserve pannum."""
+    if not s:
+        return ""
+    s = html.unescape(s)
+    s = s.replace("\xa0", " ")
+    # <br> -> newline/space
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
+    # Remove HTML tags
+    s = re.sub(r"</?(?:p|strong|em|b|i|u|span|div)[^>]*>", "", s, flags=re.IGNORECASE)
+    return s.strip("\r\n")
 
 
-def extract_docx_table_headers(file):
-    doc = Document(file)
-    all_table_headers = []
-    for t_idx, table in enumerate(doc.tables, start=1):
-        if len(table.rows) > 0:
-            row_cells = [normalize_text(cell.text) for cell in table.rows[0].cells]
-            all_table_headers.append({
-                "table_index": t_idx,
-                "headers": row_cells
-            })
-    return all_table_headers
+def normalize_ws(s: str) -> str:
+    """Multiple spaces / tabs / newlines -> single space."""
+    return re.sub(r"\s+", " ", s or "").strip()
 
 
-def check_tp4_for_headers(file_bytes, headers_to_check):
+def normalize_for_match(s: str) -> str:
+    """Fuzzy matching-kaga lowercase + punctuation-safe version."""
+    s = normalize_ws(clean_html_to_text(s)).lower()
+    s = re.sub(r"[^a-z0-9\s]", "", s)
+    return normalize_ws(s)
+
+
+def find_diff_summary(expected: str, actual: str, max_len: int = 180) -> str:
+    """Exact missing / additional content snippet kaattum."""
+    e_words = expected.split()
+    a_words = actual.split()
+    missing = []
+    extra = []
+    for token in ndiff(e_words, a_words):
+        if token.startswith("- "):
+            missing.append(token[2:])
+        elif token.startswith("+ "):
+            extra.append(token[2:])
+    parts = []
+    if missing:
+        parts.append(f"Missing: '{' '.join(missing)[:max_len]}'")
+    if extra:
+        parts.append(f"Additional: '{' '.join(extra)[:max_len]}'")
+    return " | ".join(parts) if parts else "Text mismatch (check punctuation/casing)."
+
+
+def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual: str):
     """
-    .tp4 file XML-based iruntha tag & value check pannum.
-    Plain text / custom markup format-la iruntha direct text search & tag pattern check pannum.
+    Rendu text compare panni:
+    - Exact match -> None
+    - Space-only diff -> Space Issue (Additional / Missing space)
+    - Word/char diff -> Content Issue (Missing / Additional content)
     """
-    raw_text = file_bytes.decode("utf-8", errors="ignore")
-    norm_text = normalize_text(raw_text).lower()
+    exp = (expected or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    act = (actual or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
 
-    xml_tags = set()
-    xml_values = set()
-    parsed_as_xml = False
+    # Strip only outer newlines
+    exp_s = exp.strip("\n")
+    act_s = act.strip("\n")
 
-    # Try 1: Parse as standard XML
-    try:
-        root = ET.fromstring(file_bytes)
-        parsed_as_xml = True
-        for elem in root.iter():
-            clean_tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-            xml_tags.add(clean_tag.lower())
-            if elem.text and elem.text.strip():
-                xml_values.add(normalize_text(elem.text).lower())
-    except Exception:
-        # Fallback: Extract <tag> patterns via regex for non-strict .tp4 files
-        found_tags = re.findall(r"<\s*([a-zA-Z0-9_:-]+)", raw_text)
-        xml_tags = {t.lower() for t in found_tags}
+    if exp_s == act_s:
+        return None
 
-    results = {}
-    for h in headers_to_check:
-        h_lower = normalize_text(h).lower()
-        found_exact_value = h_lower in xml_values if parsed_as_xml else False
-        found_in_text = h_lower in norm_text
-        simplified = re.sub(r"[^a-z0-9]", "", h_lower)
-        found_as_tag = any(simplified and simplified in tag for tag in xml_tags)
+    exp_norm = normalize_ws(exp_s)
+    act_norm = normalize_ws(act_s)
 
-        results[h] = {
-            "found": found_exact_value or found_in_text,
-            "found_exact_value": found_exact_value,
-            "found_in_text": found_in_text,
-            "found_as_tag": found_as_tag,
-            "parsed_as_xml": parsed_as_xml
+    # Empty checks
+    if exp_norm and not act_norm:
+        return {
+            "DOCX Q#": q_id,
+            "TP4 ID": tp4_id,
+            "Field": field_name,
+            "Issue Type": "Missing Content",
+            "Severity": "ERROR",
+            "Details": "TP4-la intha content complete-ah missing.",
+            "DOCX Content": exp_norm[:300],
+            "TP4 Content": ""
         }
-    return results
+    if not exp_norm and act_norm:
+        return {
+            "DOCX Q#": q_id,
+            "TP4 ID": tp4_id,
+            "Field": field_name,
+            "Issue Type": "Additional Content",
+            "Severity": "WARNING",
+            "Details": "DOCX-la illatha extra content TP4-la irukku.",
+            "DOCX Content": "",
+            "TP4 Content": act_norm[:300]
+        }
+
+    # Whitespace-only difference (additional / missing / leading / trailing / double space)
+    if exp_norm == act_norm:
+        if len(act_s) > len(exp_s):
+            issue_type = "Additional Space"
+            detail = f"Extra space / newline in TP4 (DOCX len={len(exp_s)}, TP4 len={len(act_s)})."
+        elif len(act_s) < len(exp_s):
+            issue_type = "Missing Space"
+            detail = f"Missing space / newline in TP4 (DOCX len={len(exp_s)}, TP4 len={len(act_s)})."
+        else:
+            issue_type = "Space / Linebreak Difference"
+            detail = "Space or newline formatting difference between DOCX and TP4."
+        return {
+            "DOCX Q#": q_id,
+            "TP4 ID": tp4_id,
+            "Field": field_name,
+            "Issue Type": issue_type,
+            "Severity": "WARNING",
+            "Details": detail,
+            "DOCX Content": repr(exp_s[:200]),
+            "TP4 Content": repr(act_s[:200])
+        }
+
+    # Actual content mismatch
+    diff_msg = find_diff_summary(exp_norm, act_norm)
+    return {
+        "DOCX Q#": q_id,
+        "TP4 ID": tp4_id,
+        "Field": field_name,
+        "Issue Type": "Content Mismatch",
+        "Severity": "ERROR",
+        "Details": diff_msg,
+        "DOCX Content": exp_norm[:300],
+        "TP4 Content": act_norm[:300]
+    }
 
 
+# ----------------------------
+# DOCX Parser
+# ----------------------------
+def split_question_and_options(cell_text: str):
+    """
+    'Question text\nA. opt1\nB. opt2\nC. opt3\nD. opt4' -> (stem, {'A': 'opt1', ...})
+    """
+    text = (cell_text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    pattern = re.compile(r"(?:^|\n)\s*([A-E])[\.\)]\s+", flags=re.MULTILINE)
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text, {}
+
+    stem = text[:matches[0].start()].strip("\n")
+    options = {}
+    for i, m in enumerate(matches):
+        label = m.group(1).upper()
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        options[label] = text[start:end].strip("\n")
+    return stem, options
+
+
+def parse_docx(file):
+    doc = Document(file)
+    questions = []
+    for t_idx, table in enumerate(doc.tables, start=1):
+        if len(table.rows) < 2:
+            continue
+        headers = [normalize_ws(c.text).lower() for c in table.rows[0].cells]
+        num_cols = len(headers)
+
+        is_mcq_table = any("option" in h for h in headers) or num_cols >= 5
+
+        for row in table.rows[1:]:
+            cells = [c.text for c in row.cells]
+            if not any(normalize_ws(c) for c in cells):
+                continue
+
+            q_num = normalize_ws(cells[0]) if len(cells) > 0 else ""
+            raw_q = cells[1] if len(cells) > 1 else ""
+            ref = cells[2] if len(cells) > 2 else ""
+            ans = cells[3] if len(cells) > 3 else ""
+            feedback = cells[4] if len(cells) > 4 else ""
+
+            stem, options = split_question_and_options(raw_q)
+            q_type = "MCQ/TF" if (options or is_mcq_table) else "Essay/SA"
+
+            questions.append({
+                "table_index": t_idx,
+                "q_num": q_num,
+                "type": q_type,
+                "question": stem,
+                "options": options,
+                "reference": ref,
+                "ans": ans.strip(),
+                "feedback": feedback.strip()
+            })
+    return questions
+
+
+# ----------------------------
+# TP4 Parser (EZTest Format)
+# ----------------------------
+def parse_tp4(file_bytes: bytes):
+    """
+    EZTest .tp4 (binary + embedded XML <questionProperties>) file-a parse panni
+    individual question records edukkum.
+    """
+    raw = file_bytes.decode("latin-1", errors="ignore")
+    # Split by <questionProperties> ... </questionProperties>
+    blocks = re.split(r"(<\?xml[^>]*\?>\s*<questionProperties>.*?</questionProperties>)", raw, flags=re.DOTALL)
+
+    records = []
+    for i in range(0, len(blocks) - 1, 2):
+        body = blocks[i]
+        props_xml = blocks[i + 1]
+
+        # Focus on the tail region before this questionProperties block (avoid previous binary tail)
+        tb_matches = list(re.finditer(r"TB\s*\d{2}-\d+", body))
+        if not tb_matches:
+            continue
+        tb_match = tb_matches[-1]
+        tb_id = tb_match.group(0)
+
+        # Look slightly before TB id for the question stem (<p>...</p>)
+        pre_slice = body[max(0, tb_match.start() - 1200):tb_match.start()]
+        post_slice = body[tb_match.end():]
+
+        # Extract stem <p>...</p> (handle nested <p><p>...</p></p>)
+        stem_matches = re.findall(r"<p>(.*)</p>", pre_slice, flags=re.IGNORECASE | re.DOTALL)
+        if stem_matches:
+            stem_raw = stem_matches[-1]
+        else:
+            stem_raw = ""
+        stem_clean = clean_html_to_text(stem_raw)
+
+        # Extract commonFeedback from XML
+        fb_m = re.search(
+            r'<property\s+name="commonFeedback"\s+type="string"\s+value="([^"]*)"',
+            props_xml
+        )
+        feedback_clean = clean_html_to_text(fb_m.group(1)) if fb_m else ""
+
+        # Check if MCQ/TF (has binary answer flags like 0  1  0  0 or 1  0)
+        p_options = re.findall(r"<p>(.*?)</p>", post_slice, flags=re.IGNORECASE | re.DOTALL)
+        flag_match = re.search(r"(\b[01]\b(?:\s+\b[01]\b){1,4})", post_slice)
+
+        ans_letter = ""
+        essay_ans = ""
+        options_list = []
+
+        # Detect essay vs MCQ using fieldWidth property in questionProperties
+        is_essay = 'name="fieldWidth"' in props_xml
+
+        if is_essay:
+            # For essay/short answer, model answer is stored in <p>...</p> in post_slice
+            if p_options:
+                essay_ans = clean_html_to_text(p_options[0])
+        else:
+            options_list = [clean_html_to_text(opt) for opt in p_options[:5]]
+            if flag_match:
+                bits = flag_match.group(1).split()
+                if "1" in bits:
+                    idx = bits.index("1")
+                    letters = ["A", "B", "C", "D", "E"]
+                    if idx < len(letters):
+                        ans_letter = letters[idx]
+
+        records.append({
+            "tp4_id": tb_id,
+            "question": stem_clean,
+            "options": options_list,
+            "ans_letter": ans_letter,
+            "essay_ans": essay_ans,
+            "feedback": feedback_clean,
+            "is_essay": is_essay
+        })
+
+    return records
+
+
+def match_docx_to_tp4(docx_q, tp4_records, threshold=0.65):
+    """Best matching TP4 record-a return pannum."""
+    target = normalize_for_match(docx_q["question"])
+    best_rec = None
+    best_score = 0.0
+    for rec in tp4_records:
+        cand = normalize_for_match(rec["question"])
+        if not cand or not target:
+            continue
+        score = SequenceMatcher(None, target, cand).ratio()
+        if score > best_score:
+            best_score = score
+            best_rec = rec
+    if best_score >= threshold:
+        return best_rec, best_score
+    return None, best_score
+
+
+# ----------------------------
+# Main UI Logic
+# ----------------------------
 if docx_file and tp4_file:
-    if st.button("Validate Headers"):
+    if st.button("Run Complete QA Check", type="primary"):
         try:
-            tables_info = extract_docx_table_headers(docx_file)
+            docx_questions = parse_docx(docx_file)
             tp4_bytes = tp4_file.read()
-            tp4_check = check_tp4_for_headers(tp4_bytes, expected_headers)
+            tp4_records = parse_tp4(tp4_bytes)
 
-            errors = []
+            issues = []
+            matched_count = 0
 
-            # 1. Check DOCX Table Header row
-            if not tables_info:
-                errors.append({
-                    "Source": "DOCX",
-                    "Table": "-",
-                    "Header": "ALL",
-                    "Status": "ERROR",
-                    "Details": "DOCX file-la entha table-um kidaikkala."
-                })
-            else:
-                for tbl in tables_info:
-                    t_idx = tbl["table_index"]
-                    actual_headers = tbl["headers"]
-                    for exp_h in expected_headers:
-                        if not any(normalize_text(exp_h).lower() == ah.lower() for ah in actual_headers):
-                            errors.append({
-                                "Source": "DOCX",
-                                "Table": f"Table {t_idx}",
-                                "Header": exp_h,
-                                "Status": "ERROR",
-                                "Details": f"DOCX Table {t_idx} header row-la '{exp_h}' illa (Found: {actual_headers})"
-                            })
+            for dq in docx_questions:
+                q_id = dq["q_num"]
+                rec, score = match_docx_to_tp4(dq, tp4_records, threshold=match_threshold)
 
-            # 2. Check Output TP4
-            for exp_h in expected_headers:
-                info = tp4_check[exp_h]
-                if not info["found"]:
-                    note = "TP4 file-la header text kidaikkala."
-                    if info["found_as_tag"]:
-                        note += " (Aana similar tag name irukku — mapping verify pannunga.)"
-                    errors.append({
-                        "Source": "TP4",
-                        "Table": "-",
-                        "Header": exp_h,
-                        "Status": "ERROR",
-                        "Details": note
+                if not rec:
+                    issues.append({
+                        "DOCX Q#": q_id,
+                        "TP4 ID": "NOT FOUND",
+                        "Field": "Question",
+                        "Issue Type": "Missing Question in TP4",
+                        "Severity": "ERROR",
+                        "Details": f"Closest match similarity: {score:.2f} (threshold: {match_threshold})",
+                        "DOCX Content": normalize_ws(dq["question"])[:300],
+                        "TP4 Content": ""
                     })
+                    continue
 
-            # Summary Metrics
-            st.subheader("Validation Summary")
-            c1, c2, c3 = st.columns(3)
-            c1.metric("DOCX Tables Found", len(tables_info))
-            c2.metric("Expected Headers", len(expected_headers))
-            c3.metric("Total Errors", len(errors))
+                matched_count += 1
+                tp4_id = rec["tp4_id"]
 
-            if not errors:
-                st.success("Ella expected headers-um DOCX table matrum Output TP4 file-la correct-ah irukku!")
+                # 1. Question Content
+                q_issue = compare_field(q_id, tp4_id, "Question", dq["question"], rec["question"])
+                if q_issue:
+                    issues.append(q_issue)
+
+                # 2. Options & Answer Content
+                if dq["type"] == "MCQ/TF":
+                    # Options check
+                    for idx, (label, opt_text) in enumerate(dq["options"].items()):
+                        tp4_opt = rec["options"][idx] if idx < len(rec["options"]) else ""
+                        opt_issue = compare_field(q_id, tp4_id, f"Option {label}", opt_text, tp4_opt)
+                        if opt_issue:
+                            issues.append(opt_issue)
+
+                    # Extra options in TP4?
+                    if len(rec["options"]) > len(dq["options"]) and dq["options"]:
+                        issues.append({
+                            "DOCX Q#": q_id,
+                            "TP4 ID": tp4_id,
+                            "Field": "Options",
+                            "Issue Type": "Additional Content",
+                            "Severity": "WARNING",
+                            "Details": f"TP4-la {len(rec['options'])} options irukku, DOCX-la {len(dq['options'])} options irukku.",
+                            "DOCX Content": str(list(dq["options"].values()))[:200],
+                            "TP4 Content": str(rec["options"])[:200]
+                        })
+
+                    # Answer key check
+                    ans_issue = compare_field(q_id, tp4_id, "Answer", dq["ans"].upper(), rec["ans_letter"].upper())
+                    if ans_issue:
+                        issues.append(ans_issue)
+                else:
+                    # Essay / Short Answer model answer check
+                    ea_issue = compare_field(q_id, tp4_id, "Answer (Essay/SA)", dq["ans"], rec["essay_ans"])
+                    if ea_issue:
+                        issues.append(ea_issue)
+
+                # 3. Feedback Content
+                fb_issue = compare_field(q_id, tp4_id, "Feedback", dq["feedback"], rec["feedback"])
+                if fb_issue:
+                    issues.append(fb_issue)
+
+            # Metrics Display
+            st.subheader("QA Summary")
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("DOCX Questions", len(docx_questions))
+            c2.metric("TP4 Records Parsed", len(tp4_records))
+            c3.metric("Matched Questions", matched_count)
+            c4.metric("Total Issues Found", len(issues))
+
+            if not issues:
+                st.success("Super! Ella Question, Option, Answer matrum Feedback content-um DOCX & TP4-la exact-ah match aaguthu!")
             else:
-                st.error(f"{len(errors)} error(s) kandupidikkappattathu! Keela check pannunga:")
-                df_errors = pd.DataFrame(errors)
-                st.dataframe(df_errors, use_container_width=True)
+                df_issues = pd.DataFrame(issues)
+                st.error(f"Total {len(issues)} issue(s) kandupidikkappattathu!")
+                st.dataframe(df_issues, use_container_width=True)
 
-                # Excel (.xlsx) Error Report Download
+                # Summary dataframe by Issue Type
+                df_summary = (
+                    df_issues.groupby(["Field", "Issue Type", "Severity"])
+                    .size()
+                    .reset_index(name="Count")
+                )
+
+                # Styled Excel (.xlsx) Report Generation
                 excel_buffer = io.BytesIO()
                 with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-                    df_errors.to_excel(writer, index=False, sheet_name="Error Report")
-                    worksheet = writer.sheets["Error Report"]
-                    for col in worksheet.columns:
-                        max_len = max(len(str(cell.value or "")) for cell in col)
-                        worksheet.column_dimensions[col[0].column_letter].width = min(max_len + 4, 60)
+                    df_summary.to_excel(writer, index=False, sheet_name="Summary")
+                    df_issues.to_excel(writer, index=False, sheet_name="Detailed Issues")
+
+                    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+                    header_font = Font(color="FFFFFF", bold=True)
+
+                    for sheet_name in ["Summary", "Detailed Issues"]:
+                        ws = writer.sheets[sheet_name]
+                        for cell in ws[1]:
+                            cell.fill = header_fill
+                            cell.font = header_font
+                            cell.alignment = Alignment(horizontal="center", vertical="center")
+                        ws.freeze_panes = "A2"
+                        ws.auto_filter.ref = ws.dimensions
+                        for col in ws.columns:
+                            max_len = max(len(str(c.value or "")) for c in col)
+                            ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 55)
 
                 st.download_button(
-                    label="Download Error Report (Excel)",
+                    label="Download Detailed Error Report (Excel)",
                     data=excel_buffer.getvalue(),
-                    file_name="eztest_header_error_report.xlsx",
+                    file_name="eztest_qa_error_report.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
 
-            with st.expander("View Debug Details (DOCX Tables & TP4 Match)"):
-                st.write("**Extracted DOCX Table Headers:**")
-                st.json(tables_info)
-                st.write("**TP4 Header Match Status:**")
-                st.json(tp4_check)
+            with st.expander("View Parsed DOCX Questions (Debug)"):
+                st.json(docx_questions[:5])
 
         except Exception as e:
             st.error(f"Error processing files: {e}")
