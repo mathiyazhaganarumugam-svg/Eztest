@@ -8,14 +8,8 @@ import zipfile
 from difflib import SequenceMatcher, ndiff
 from openpyxl.styles import Font, PatternFill, Alignment
 
-st.set_page_config(page_title="EZTest Full QA Validator", layout="wide")
-st.title("EZTest: DOCX vs ZIP/TP4 Complete Content QA Validator")
-
-st.write(
-    "Input `.docx` file matrum Output `.zip` (or `.tp4`) file upload pannunga. "
-    "Question, Options, Answer, Feedback content-la **missing/additional content & space** check panni, "
-    "ella MCQ questions-kum **`order` value=`\"scrambled\"`** compulsory irukka nu validate panni Excel Report tharum."
-)
+st.set_page_config(page_title="Eztest QA validator", layout="wide")
+st.title("Eztest QA validator")
 
 col1, col2 = st.columns(2)
 with col1:
@@ -23,14 +17,7 @@ with col1:
 with col2:
     output_file = st.file_uploader("Upload Output ZIP / TP4 File", type=["zip", "tp4", "xml", "txt"])
 
-match_threshold = st.slider(
-    "Question Matching Sensitivity (Similarity Threshold)",
-    min_value=0.45,
-    max_value=0.95,
-    value=0.65,
-    step=0.05,
-    help="Question text konjam edit aagiyirunthalum match aaga 0.65 best."
-)
+match_threshold = 0.65
 
 
 # ----------------------------
@@ -44,7 +31,7 @@ def read_output_tp4_bytes(uploaded_file):
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
             tp4_entries = [name for name in zf.namelist() if name.lower().endswith(".tp4")]
             if not tp4_entries:
-                raise ValueError(f"ZIP file-la entha .tp4 file-um kidaikkala. Found files: {zf.namelist()}")
+                raise ValueError(f"No .tp4 file found inside the ZIP archive. Found files: {zf.namelist()}")
             chosen_entry = tp4_entries[0]
             return zf.read(chosen_entry), chosen_entry
 
@@ -89,7 +76,7 @@ def find_diff_summary(expected: str, actual: str, max_len: int = 180) -> str:
         parts.append(f"Missing: '{' '.join(missing)[:max_len]}'")
     if extra:
         parts.append(f"Additional: '{' '.join(extra)[:max_len]}'")
-    return " | ".join(parts) if parts else "Text mismatch (check punctuation/casing)."
+    return " | ".join(parts) if parts else "Text mismatch (check punctuation or casing)."
 
 
 def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual: str):
@@ -112,7 +99,7 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
             "Field": field_name,
             "Issue Type": "Missing Content",
             "Severity": "ERROR",
-            "Details": "TP4-la intha content complete-ah missing.",
+            "Details": "Content is completely missing in the TP4 file.",
             "DOCX Content": exp_norm[:300],
             "TP4 Content": ""
         }
@@ -123,7 +110,7 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
             "Field": field_name,
             "Issue Type": "Additional Content",
             "Severity": "WARNING",
-            "Details": "DOCX-la illatha extra content TP4-la irukku.",
+            "Details": "Extra content found in TP4 that is not present in DOCX.",
             "DOCX Content": "",
             "TP4 Content": act_norm[:300]
         }
@@ -131,10 +118,10 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
     if exp_norm == act_norm:
         if len(act_s) > len(exp_s):
             issue_type = "Additional Space"
-            detail = f"Extra space / newline in TP4 (DOCX len={len(exp_s)}, TP4 len={len(act_s)})."
+            detail = f"Extra space or newline detected in TP4 (DOCX length={len(exp_s)}, TP4 length={len(act_s)})."
         elif len(act_s) < len(exp_s):
             issue_type = "Missing Space"
-            detail = f"Missing space / newline in TP4 (DOCX len={len(exp_s)}, TP4 len={len(act_s)})."
+            detail = f"Missing space or newline detected in TP4 (DOCX length={len(exp_s)}, TP4 length={len(act_s)})."
         else:
             issue_type = "Space / Linebreak Difference"
             detail = "Space or newline formatting difference between DOCX and TP4."
@@ -279,7 +266,6 @@ def parse_tp4(file_bytes: bytes):
         )
         feedback_clean = clean_html_to_text(fb_m.group(1)) if fb_m else ""
 
-        # Extract order property (for MCQ scrambled check)
         order_m = re.search(
             r'<property\s+name="order"\s+type="string"\s+value="([^"]*)"',
             props_xml
@@ -294,7 +280,6 @@ def parse_tp4(file_bytes: bytes):
         options_list = []
 
         is_essay = 'name="fieldWidth"' in props_xml
-        # True/False questions have followupTag / includeNotApplicable and no layout="vertical"
         is_tf = 'name="includeNotApplicable"' in props_xml and 'name="layout"' not in props_xml
         is_mcq = (not is_essay) and (not is_tf) and ('name="layout"' in props_xml or len(p_options) >= 3)
 
@@ -359,7 +344,7 @@ if docx_file and output_file:
             issues = []
             matched_count = 0
 
-            # 1. Validate EVERY MCQ in TP4 for compulsory order="scrambled"
+            # 1. Validate every MCQ in TP4 for compulsory order="scrambled"
             mcq_total = 0
             mcq_scrambled_issues = 0
             for rec in tp4_records:
@@ -374,7 +359,7 @@ if docx_file and output_file:
                             "Field": "Order Property (MCQ)",
                             "Issue Type": "Missing Scrambled Setting",
                             "Severity": "ERROR",
-                            "Details": 'TP4 MCQ question-la <property name="order" value="scrambled" /> tag missing.',
+                            "Details": 'Missing <property name="order" value="scrambled" /> tag in MCQ question.',
                             "DOCX Content": 'Expected: value="scrambled"',
                             "TP4 Content": "Property 'order' NOT FOUND"
                         })
@@ -386,7 +371,7 @@ if docx_file and output_file:
                             "Field": "Order Property (MCQ)",
                             "Issue Type": "Order Mismatch (Not Scrambled)",
                             "Severity": "ERROR",
-                            "Details": f'MCQ order value must be "scrambled", aana TP4-la value="{ov}" nu irukku.',
+                            "Details": f'MCQ order value must be "scrambled", but found value="{ov}" in TP4.',
                             "DOCX Content": 'Expected: value="scrambled"',
                             "TP4 Content": f'Found: value="{ov}"'
                         })
@@ -432,7 +417,7 @@ if docx_file and output_file:
                             "Field": "Options",
                             "Issue Type": "Additional Content",
                             "Severity": "WARNING",
-                            "Details": f"TP4-la {len(rec['options'])} options irukku, DOCX-la {len(dq['options'])} options irukku.",
+                            "Details": f"TP4 has {len(rec['options'])} options, while DOCX has {len(dq['options'])} options.",
                             "DOCX Content": str(list(dq["options"].values()))[:200],
                             "TP4 Content": str(rec["options"])[:200]
                         })
@@ -459,7 +444,7 @@ if docx_file and output_file:
             c5.metric("Total Issues Found", len(issues))
 
             if not issues:
-                st.success('Super! Ella Question, Option, Answer, Feedback content matrum MCQ value="scrambled" exact-ah match aaguthu!')
+                st.success('All Question, Option, Answer, Feedback content and MCQ value="scrambled" settings match exactly!')
                 pass_summary = pd.DataFrame([{
                     "Status": "PASS",
                     "Extracted File": extracted_name,
@@ -479,7 +464,7 @@ if docx_file and output_file:
                 )
             else:
                 df_issues = pd.DataFrame(issues)
-                st.error(f"Total {len(issues)} issue(s) kandupidikkappattathu!")
+                st.error(f"Total {len(issues)} issue(s) found!")
                 st.dataframe(df_issues, use_container_width=True)
 
                 df_summary = (
