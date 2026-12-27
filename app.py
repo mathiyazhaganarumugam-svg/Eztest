@@ -171,6 +171,34 @@ def compare_field(q_id: str, tp4_id: str, field_name: str, expected: str, actual
 
 
 # ----------------------------
+# Excel Report Builder Helper
+# ----------------------------
+def style_excel_sheet(ws):
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    for col in ws.columns:
+        max_len = max(len(str(c.value or "")) for c in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 55)
+
+
+def build_excel_report(df_summary: pd.DataFrame, df_issues: pd.DataFrame = None) -> bytes:
+    excel_buffer = io.BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        df_summary.to_excel(writer, index=False, sheet_name="Summary")
+        style_excel_sheet(writer.sheets["Summary"])
+        if df_issues is not None and not df_issues.empty:
+            df_issues.to_excel(writer, index=False, sheet_name="Detailed Issues")
+            style_excel_sheet(writer.sheets["Detailed Issues"])
+    return excel_buffer.getvalue()
+
+
+# ----------------------------
 # DOCX Parser
 # ----------------------------
 def split_question_and_options(cell_text: str):
@@ -393,6 +421,21 @@ if docx_file and output_file:
 
             if not issues:
                 st.success("Super! Ella Question, Option, Answer matrum Feedback content-um DOCX & TP4-la exact-ah match aaguthu!")
+                pass_summary = pd.DataFrame([{
+                    "Status": "PASS",
+                    "Extracted File": extracted_name,
+                    "DOCX Questions": len(docx_questions),
+                    "Matched Questions": matched_count,
+                    "Total Issues": 0,
+                    "Message": "No issues found. All content matches."
+                }])
+                excel_bytes = build_excel_report(pass_summary)
+                st.download_button(
+                    label="Download QA Pass Report (Excel)",
+                    data=excel_bytes,
+                    file_name="eztest_qa_pass_report.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
             else:
                 df_issues = pd.DataFrame(issues)
                 st.error(f"Total {len(issues)} issue(s) kandupidikkappattathu!")
@@ -404,29 +447,10 @@ if docx_file and output_file:
                     .reset_index(name="Count")
                 )
 
-                excel_buffer = io.BytesIO()
-                with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-                    df_summary.to_excel(writer, index=False, sheet_name="Summary")
-                    df_issues.to_excel(writer, index=False, sheet_name="Detailed Issues")
-
-                    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-                    header_font = Font(color="FFFFFF", bold=True)
-
-                    for sheet_name in ["Summary", "Detailed Issues"]:
-                        ws = writer.sheets[sheet_name]
-                        for cell in ws[1]:
-                            cell.fill = header_fill
-                            cell.font = header_font
-                            cell.alignment = Alignment(horizontal="center", vertical="center")
-                        ws.freeze_panes = "A2"
-                        ws.auto_filter.ref = ws.dimensions
-                        for col in ws.columns:
-                            max_len = max(len(str(c.value or "")) for c in col)
-                            ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 55)
-
+                excel_bytes = build_excel_report(df_summary, df_issues)
                 st.download_button(
                     label="Download Detailed Error Report (Excel)",
-                    data=excel_buffer.getvalue(),
+                    data=excel_bytes,
                     file_name="eztest_qa_error_report.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
