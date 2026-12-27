@@ -13,8 +13,8 @@ st.title("EZTest: DOCX vs ZIP/TP4 Complete Content QA Validator")
 
 st.write(
     "Input `.docx` file matrum Output `.zip` (or `.tp4`) file upload pannunga. "
-    "ZIP kulla irukka `.tp4` file-a automatic-ah extract panni, Question, Options, Answer, Feedback content-la "
-    "**missing content, additional content, missing space, additional space** ellathayum check panni Excel Error Report tharum."
+    "Question, Options, Answer, Feedback content-la **missing/additional content & space** check panni, "
+    "ella MCQ questions-kum **`order` value=`\"scrambled\"`** compulsory irukka nu validate panni Excel Report tharum."
 )
 
 col1, col2 = st.columns(2)
@@ -37,10 +37,6 @@ match_threshold = st.slider(
 # Extract TP4 from ZIP or Direct Upload
 # ----------------------------
 def read_output_tp4_bytes(uploaded_file):
-    """
-    Uploaded file .zip-a iruntha, athukulla irukka .tp4 file-a automatic-ah extract pannum.
-    Direct .tp4 / .xml / .txt file-a iruntha appadiye bytes return pannum.
-    """
     file_name = uploaded_file.name.lower()
     raw_bytes = uploaded_file.read()
 
@@ -59,7 +55,6 @@ def read_output_tp4_bytes(uploaded_file):
 # Text Cleaning & Diff Helpers
 # ----------------------------
 def clean_html_to_text(s: str) -> str:
-    """HTML tags remove panni entities decode pannum, aana spaces-a preserve pannum."""
     if not s:
         return ""
     s = html.unescape(s)
@@ -70,19 +65,16 @@ def clean_html_to_text(s: str) -> str:
 
 
 def normalize_ws(s: str) -> str:
-    """Multiple spaces / tabs / newlines -> single space."""
     return re.sub(r"\s+", " ", s or "").strip()
 
 
 def normalize_for_match(s: str) -> str:
-    """Fuzzy matching-kaga lowercase + punctuation-safe version."""
     s = normalize_ws(clean_html_to_text(s)).lower()
     s = re.sub(r"[^a-z0-9\s]", "", s)
     return normalize_ws(s)
 
 
 def find_diff_summary(expected: str, actual: str, max_len: int = 180) -> str:
-    """Exact missing / additional content snippet kaattum."""
     e_words = expected.split()
     a_words = actual.split()
     missing = []
@@ -287,6 +279,13 @@ def parse_tp4(file_bytes: bytes):
         )
         feedback_clean = clean_html_to_text(fb_m.group(1)) if fb_m else ""
 
+        # Extract order property (for MCQ scrambled check)
+        order_m = re.search(
+            r'<property\s+name="order"\s+type="string"\s+value="([^"]*)"',
+            props_xml
+        )
+        order_value = order_m.group(1).strip() if order_m else None
+
         p_options = re.findall(r"<p>(.*?)</p>", post_slice, flags=re.IGNORECASE | re.DOTALL)
         flag_match = re.search(r"(\b[01]\b(?:\s+\b[01]\b){1,4})", post_slice)
 
@@ -295,6 +294,9 @@ def parse_tp4(file_bytes: bytes):
         options_list = []
 
         is_essay = 'name="fieldWidth"' in props_xml
+        # True/False questions have followupTag / includeNotApplicable and no layout="vertical"
+        is_tf = 'name="includeNotApplicable"' in props_xml and 'name="layout"' not in props_xml
+        is_mcq = (not is_essay) and (not is_tf) and ('name="layout"' in props_xml or len(p_options) >= 3)
 
         if is_essay:
             if p_options:
@@ -316,7 +318,10 @@ def parse_tp4(file_bytes: bytes):
             "ans_letter": ans_letter,
             "essay_ans": essay_ans,
             "feedback": feedback_clean,
-            "is_essay": is_essay
+            "order_value": order_value,
+            "is_essay": is_essay,
+            "is_tf": is_tf,
+            "is_mcq": is_mcq
         })
 
     return records
@@ -354,6 +359,39 @@ if docx_file and output_file:
             issues = []
             matched_count = 0
 
+            # 1. Validate EVERY MCQ in TP4 for compulsory order="scrambled"
+            mcq_total = 0
+            mcq_scrambled_issues = 0
+            for rec in tp4_records:
+                if rec["is_mcq"]:
+                    mcq_total += 1
+                    ov = rec["order_value"]
+                    if ov is None:
+                        mcq_scrambled_issues += 1
+                        issues.append({
+                            "DOCX Q#": "-",
+                            "TP4 ID": rec["tp4_id"],
+                            "Field": "Order Property (MCQ)",
+                            "Issue Type": "Missing Scrambled Setting",
+                            "Severity": "ERROR",
+                            "Details": 'TP4 MCQ question-la <property name="order" value="scrambled" /> tag missing.',
+                            "DOCX Content": 'Expected: value="scrambled"',
+                            "TP4 Content": "Property 'order' NOT FOUND"
+                        })
+                    elif ov.lower() != "scrambled":
+                        mcq_scrambled_issues += 1
+                        issues.append({
+                            "DOCX Q#": "-",
+                            "TP4 ID": rec["tp4_id"],
+                            "Field": "Order Property (MCQ)",
+                            "Issue Type": "Order Mismatch (Not Scrambled)",
+                            "Severity": "ERROR",
+                            "Details": f'MCQ order value must be "scrambled", aana TP4-la value="{ov}" nu irukku.',
+                            "DOCX Content": 'Expected: value="scrambled"',
+                            "TP4 Content": f'Found: value="{ov}"'
+                        })
+
+            # 2. Compare DOCX Questions vs TP4 Content
             for dq in docx_questions:
                 q_id = dq["q_num"]
                 rec, score = match_docx_to_tp4(dq, tp4_records, threshold=match_threshold)
@@ -374,12 +412,12 @@ if docx_file and output_file:
                 matched_count += 1
                 tp4_id = rec["tp4_id"]
 
-                # 1. Question Content
+                # Question Content
                 q_issue = compare_field(q_id, tp4_id, "Question", dq["question"], rec["question"])
                 if q_issue:
                     issues.append(q_issue)
 
-                # 2. Options & Answer Content
+                # Options & Answer Content
                 if dq["type"] == "MCQ/TF":
                     for idx, (label, opt_text) in enumerate(dq["options"].items()):
                         tp4_opt = rec["options"][idx] if idx < len(rec["options"]) else ""
@@ -407,27 +445,30 @@ if docx_file and output_file:
                     if ea_issue:
                         issues.append(ea_issue)
 
-                # 3. Feedback Content
+                # Feedback Content
                 fb_issue = compare_field(q_id, tp4_id, "Feedback", dq["feedback"], rec["feedback"])
                 if fb_issue:
                     issues.append(fb_issue)
 
             st.subheader("QA Summary")
-            c1, c2, c3, c4 = st.columns(4)
+            c1, c2, c3, c4, c5 = st.columns(5)
             c1.metric("DOCX Questions", len(docx_questions))
-            c2.metric("TP4 Records Parsed", len(tp4_records))
-            c3.metric("Matched Questions", matched_count)
-            c4.metric("Total Issues Found", len(issues))
+            c2.metric("TP4 Matched", matched_count)
+            c3.metric("TP4 MCQ Checked", mcq_total)
+            c4.metric("Scrambled Issues", mcq_scrambled_issues)
+            c5.metric("Total Issues Found", len(issues))
 
             if not issues:
-                st.success("Super! Ella Question, Option, Answer matrum Feedback content-um DOCX & TP4-la exact-ah match aaguthu!")
+                st.success('Super! Ella Question, Option, Answer, Feedback content matrum MCQ value="scrambled" exact-ah match aaguthu!')
                 pass_summary = pd.DataFrame([{
                     "Status": "PASS",
                     "Extracted File": extracted_name,
                     "DOCX Questions": len(docx_questions),
                     "Matched Questions": matched_count,
+                    "TP4 MCQ Checked": mcq_total,
+                    "Scrambled Issues": 0,
                     "Total Issues": 0,
-                    "Message": "No issues found. All content matches."
+                    "Message": 'No issues found. All content matches and all MCQs have value="scrambled".'
                 }])
                 excel_bytes = build_excel_report(pass_summary)
                 st.download_button(
